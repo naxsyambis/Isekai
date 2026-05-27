@@ -6,4 +6,5 @@ const GachaType = {
         return rows;
     }
 };
+
 module.exports = GachaType;

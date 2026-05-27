@@ -1,143 +1,92 @@
 const Quest = require('../models/quests');
 const Character = require('../models/characters');
-const Skill = require('../models/skills');
-const Item = require('../models/items');
-const Gacha = require('../models/gacha');
+const CharacterSkill = require('../models/character.skills');
+const Inventory = require('../models/inventory');
+const ActiveBuff = require('../models/active.buffs');
 
-// ==========================================
-// ROUTE: PLAYER TAKE QUEST
-// ==========================================
+const rankWeights = { 'E': 1, 'D': 2, 'C': 3, 'B': 4, 'A': 5, 'S': 6, 'SS': 7, 'SSS': 8 };
+
 exports.takeQuest = async (req, res) => {
     const { quest_id, character_id } = req.body;
     try {
-        // Ambil data quest menggunakan layer Model
         const quest = await Quest.findById(quest_id);
         if (!quest || quest.status !== 'available') {
-            return res.status(400).json({ 
-                status: 'error', 
-                message: 'Tugas tidak tersedia atau sudah diambil orang lain!' 
-            });
+            return res.status(400).json({ status: 'error', message: 'Tugas papan guild tidak tersedia.' });
         }
-
-        // Jalankan fungsi take quest pada model
-        await Quest.take(quest_id, character_id);
-
-        res.status(200).json({ 
-            status: 'success', 
-            message: 'Misi telah diambil! Selesaikan sebelum batas waktu berakhir.' 
-        });
+        await Quest.takeQuest(quest_id, character_id);
+        res.status(200).json({ status: 'success', message: 'Misi diambil! Segera selesaikan todo list-mu.' });
     } catch (error) {
         res.status(500).json({ status: 'error', message: error.message });
     }
 };
 
-// ==========================================
-// ROUTE: PLAYER COMPLETE QUEST (TODO LIST CHECK)
-// ==========================================
 exports.completeQuest = async (req, res) => {
     const { quest_id, character_id } = req.body;
     try {
-        // 1. Ambil data Quest via model & cek statusnya
         const quest = await Quest.findById(quest_id);
         if (!quest || quest.status !== 'taken') {
-            return res.status(400).json({ 
-                status: 'error', 
-                message: 'Misi tidak valid atau belum diambil.' 
-            });
+            return res.status(400).json({ status: 'error', message: 'Misi tidak valid atau sudah diselesaikan.' });
         }
 
-        // Cek keterlambatan waktu real-time
+        // Pengecekan Batas Waktu DL (Deadline) Secara Real-Time
         const waktuSekarang = new Date();
         if (waktuSekarang > new Date(quest.deadline)) {
-            // GAGAL KARENA TERLAMBAT: Update status quest & potong EXP via model
             await Quest.updateStatus(quest_id, 'failed');
-            await Character.updateRewards(character_id, 0, -quest.penalty_exp); 
+            // Menghapus EXP reputasi guild karena kelalaian pengerjaan tugas petualang
+            const db = require('../config/database');
+            await db.query('UPDATE characters SET current_exp_guild = GREATEST(0, current_exp_guild - ?) WHERE id = ?', [quest.penalty_exp, character_id]);
             
             return res.status(400).json({ 
                 status: 'failed', 
-                message: `Kamu terlambat! Tugas hangus dan kamu terkena penalti pengurangan ${quest.penalty_exp} EXP.` 
+                message: `Misi Gagal! Batas waktu DL habis. Kamu terkena denda penalti sebesar ${quest.penalty_exp} EXP.` 
             });
         }
 
-        // 2. HITUNG MULTIPLIER BERLAPIS VIA MODEL:
-        // A. Pengali Skill Terkuat Player (Permanen)
-        const skillMultiplier = await Skill.getMaxMultiplier(character_id);
+        // 1. Ambil Data Atribut Multiplier Kekuatan Karakter
+        const bestSkill = await CharacterSkill.getBestSkill(character_id);
+        const itemBonus = await Inventory.getEquippedBuff(character_id);
+        const gachaBonus = await ActiveBuff.getActiveBonus(character_id);
 
-        // B. Pengali Item Toko yang dipakai (Baju/Pet/Alat)
-        const itemBonusMultiplier = await Item.getEquippedBuff(character_id);
-
-        // C. Pengali Berkat Dewa dari durasi Gacha Spin
-        const gachaBonusMultiplier = await Gacha.getActiveGachaBuff(character_id);
-
-        // TOTAL KALKULASI MULTIPLIER AKHIR
-        const totalMultiplier = skillMultiplier + itemBonusMultiplier + gachaBonusMultiplier;
+        // LOGIKA PILIHAN FORMULA JALUR UTAMA (Sesuai kesepakatan Opsi A / Opsi B)
+        // Kita gunakan Opsi A: Multiplier Langsung Terhadap Poin Hadiah Dasar Tugas
+        const totalMultiplier = bestSkill.rank_multiplier + itemBonus + gachaBonus;
 
         const finalGold = Math.round(quest.base_reward_gold * totalMultiplier);
         const finalExp = Math.round(quest.base_reward_exp * totalMultiplier);
 
-        // 3. Eksekusi klaim hadiah ke database profil via model
+        // 2. Simpan Hadiah Koin dan EXP ke Guild Card
         await Quest.updateStatus(quest_id, 'completed');
         await Character.updateRewards(character_id, finalGold, finalExp);
 
-        // 4. PENGECEKAN LEVEL UP REPUTASI GUILD ADVENTURE (Per 100 EXP)
-        const character = await Character.findById(character_id);
-        let { current_exp_guild, guild_level } = character;
-        let leveledUp = false;
+        // 3. Alur Hubungan Kemajuan: Kenaikan Level Guild Reputasi Adventure
+        const updatedChar = await Character.findById(character_id);
+        let { current_exp_guild, guild_level } = updatedChar;
+        let triggeredSpinGacha = false;
 
-        if (current_exp_guild >= 100) {
+        if (current_exp_guild >= 100) { // Batas naik per 100 EXP Reputasi
             guild_level += 1;
-            current_exp_guild -= 100; // Sisa EXP disimpan
+            current_exp_guild -= 100;
             await Character.updateLevelGuild(character_id, guild_level, current_exp_guild);
-            leveledUp = true; // Flag pemicu Spin Wheel Gacha di frontend!
+            triggeredSpinGacha = true; // Trigger untuk gacha spin master dewa di halaman frontend
         }
 
         res.status(200).json({
             status: 'success',
-            message: 'Tugas Todo List sukses diselesaikan!',
-            leveledUp,
-            rewards: { 
-                gold: finalGold, 
-                exp: finalExp, 
-                multiplier_used: totalMultiplier.toFixed(2) 
-            }
+            message: 'Tugas Isekai berhasil dilaporkan!',
+            triggeredSpinGacha,
+            gained: { gold: finalGold, exp: finalExp, current_multiplier: totalMultiplier.toFixed(2) }
         });
     } catch (error) {
         res.status(500).json({ status: 'error', message: error.message });
     }
 };
 
-// ==========================================
-// ROUTE: GUILD MASTER CREATE QUEST
-// ==========================================
 exports.createQuestByGM = async (req, res) => {
-    const { 
-        title, 
-        description, 
-        difficulty, 
-        base_reward_gold, 
-        base_reward_exp, 
-        penalty_exp, 
-        deadline 
-    } = req.body;
-    const guild_master_id = req.user.id; // Didapatkan dari payload decoded JWT
-    
+    const { title, description, difficulty, base_reward_gold, base_reward_exp, penalty_exp, deadline } = req.body;
+    const guild_master_id = req.user.id;
     try {
-        // Buat quest baru menggunakan fungsi Model Quest
-        await Quest.create(
-            guild_master_id, 
-            title, 
-            description, 
-            difficulty, 
-            base_reward_gold, 
-            base_reward_exp, 
-            penalty_exp, 
-            deadline
-        );
-
-        res.status(201).json({ 
-            status: 'success', 
-            message: 'Tugas baru berhasil dirilis ke Papan Petualang!' 
-        });
+        await Quest.create(guild_master_id, title, description, difficulty, base_reward_gold, base_reward_exp, penalty_exp, deadline);
+        res.status(201).json({ status: 'success', message: 'Tugas papan informasi baru berhasil dipaku oleh Guild Master!' });
     } catch (error) {
         res.status(500).json({ status: 'error', message: error.message });
     }

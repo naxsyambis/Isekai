@@ -10,4 +10,5 @@ const Race = {
         return rows[0];
     }
 };
+
 module.exports = Race;
